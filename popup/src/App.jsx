@@ -7,6 +7,8 @@ export default function App() {
   const [showComments, setShowComments] = useState(true);
   const [showStickers, setShowStickers] = useState(true);
   const [shareStatus, setShareStatus] = useState('');
+  const [shareLink, setShareLink] = useState('');
+  const [sharing, setSharing] = useState(false);
   const [activeTab, setActiveTab] = useState('annotations');
   const [editingAnnotation, setEditingAnnotation] = useState(null);
   const [editingSticky, setEditingSticky] = useState(null);
@@ -33,30 +35,38 @@ export default function App() {
     chrome.runtime.sendMessage({ type: "TOGGLE_STICKERS", enabled: updated });
   };
 
-  const sharePage = () => {
+  const sharePage = async () => {
     setShareStatus('');
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tabId = tabs?.[0]?.id;
-      if (!tabId) {
-        setShareStatus('Не удалось найти вкладку');
+    setShareLink('');
+    setSharing(true);
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id || !/^https?:\/\//i.test(tab.url || '')) {
+        setShareStatus('Откройте веб-страницу, чтобы поделиться пометками');
         return;
       }
-      chrome.tabs.sendMessage(tabId, { action: 'buildShareLink' }, (response) => {
-        if (chrome.runtime.lastError || !response) {
-          setShareStatus('Обновите страницу и попробуйте снова');
-          return;
-        }
-        if (response.error === 'empty') {
-          setShareStatus('На этой странице пока нет пометок');
-          return;
-        }
-        navigator.clipboard.writeText(response.url).then(() => {
-          setShareStatus('Ссылка скопирована');
-        }).catch(() => {
-          setShareStatus('Не удалось скопировать ссылку');
-        });
-      });
-    });
+      const response = await chrome.tabs.sendMessage(tab.id, { action: 'buildShareLink' }, { frameId: 0 });
+      if (!response?.url) {
+        const messages = {
+          empty: 'На этой странице пока нет пометок',
+          tooLong: 'Пометок слишком много для одной ссылки',
+          storage: 'Не удалось прочитать пометки'
+        };
+        setShareStatus(messages[response?.error] || 'Не удалось создать ссылку');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(response.url);
+        setShareStatus('Ссылка скопирована');
+      } catch {
+        setShareLink(response.url);
+        setShareStatus('Скопируйте ссылку из поля ниже');
+      }
+    } catch {
+      setShareStatus('Обновите страницу и попробуйте снова');
+    } finally {
+      setSharing(false);
+    }
   };
 
   const getColorBadge = (color) => {
@@ -135,12 +145,22 @@ export default function App() {
           Скрыть стикеры
         </label>
         <button
-          className="w-full py-2 rounded border border-blue-500 text-blue-600 font-medium hover:bg-blue-50"
+          className="w-full py-2 rounded border border-blue-500 text-blue-600 font-medium hover:bg-blue-50 disabled:opacity-50"
           onClick={sharePage}
+          disabled={sharing}
         >
           Поделиться ссылкой
         </button>
-        {shareStatus && <p className="text-xs text-gray-600 text-center">{shareStatus}</p>}
+        <p className="text-xs text-gray-600" role="status">{shareStatus || 'Получателю понадобится это расширение.'}</p>
+        {shareLink && (
+          <input
+            aria-label="Ссылка на пометки"
+            className="w-full rounded border px-2 py-1 text-sm"
+            value={shareLink}
+            readOnly
+            onFocus={(event) => event.target.select()}
+          />
+        )}
       </div>
 
       {/* Поиск */}

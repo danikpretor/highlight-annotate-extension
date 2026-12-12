@@ -16,6 +16,8 @@ const COLORS = {
 };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const SHARE_KEYS = ['annotations', 'stickyNotes', 'arrows'];
+const SHARE_LIMIT = 32000;
 
 let notesVisible = true;
 let stickersVisible = true;
@@ -43,12 +45,13 @@ function isChromeAPIAvailable() {
 }
 
 function stripShare(href) {
-  const [base, hash = ''] = String(href).split('#');
-  const cleaned = hash
-    .replace(/(^|&)hlshare=[^&]*/g, '')
-    .replace(/^&/, '')
-    .replace(/&$/, '');
-  return cleaned ? `${base}#${cleaned}` : base;
+  const hashStart = href.indexOf('#');
+  if (hashStart === -1) return href;
+  if (hashStart === href.length - 1) return href.slice(0, hashStart);
+  const parts = href.slice(hashStart + 1).split('&');
+  const clean = parts.filter((part) => !part.startsWith('hlshare='));
+  if (clean.length === parts.length) return href;
+  return clean.join('&') ? `${href.slice(0, hashStart)}#${clean.join('&')}` : href.slice(0, hashStart);
 }
 
 function pageKey() {
@@ -56,7 +59,7 @@ function pageKey() {
 }
 
 function samePage(url) {
-  return !!url && stripShare(url) === pageKey();
+  return typeof url === 'string' && stripShare(url) === pageKey();
 }
 
 function encodeShare(obj) {
@@ -74,7 +77,54 @@ function decodeShare(token) {
   const b64 = token.replace(/-/g, '+').replace(/_/g, '/') + pad;
   const binary = atob(b64);
   const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-  return JSON.parse(new TextDecoder().decode(bytes));
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
+function shareItem(key, item) {
+  if (!item || typeof item.id !== 'string' || !item.id || item.id.length > 200) return null;
+  const { id } = item;
+  const timestamp = typeof item.timestamp === 'string' ? item.timestamp : undefined;
+  if (key === 'annotations' && typeof item.text === 'string' && item.text.trim()) {
+    return {
+      id, timestamp, text: item.text,
+      comment: typeof item.comment === 'string' ? item.comment : '',
+      color: Object.hasOwn(COLORS, item.color) ? item.color : 'yellow'
+    };
+  }
+  if (key === 'stickyNotes' && typeof item.content === 'string') {
+    const { x, y } = item.position || {};
+    return {
+      id, timestamp, content: item.content,
+      position: Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined,
+      anchorId: typeof item.anchorId === 'string' ? item.anchorId : '',
+      transparent: item.transparent === true
+    };
+  }
+  if (key === 'arrows') {
+    const { x1, y1, x2, y2 } = item;
+    if ([x1, y1, x2, y2].every(Number.isFinite)) return { id, x1, y1, x2, y2 };
+  }
+  return null;
+}
+
+function mergeSharedItems(current, incoming, url) {
+  const occupied = new Map(current.map((item) => [item.id, item]));
+  const ids = new Map();
+  const added = [];
+  for (const item of incoming) {
+    if (ids.has(item.id)) continue;
+    let id = item.id;
+    let suffix = 0;
+    while (occupied.has(id) && stripShare(occupied.get(id).url || '') !== url) {
+      id = `${item.id}:${++suffix}`;
+    }
+    ids.set(item.id, id);
+    if (occupied.has(id)) continue;
+    const entry = { ...item, id, url };
+    occupied.set(id, entry);
+    added.push(entry);
+  }
+  return { ids, added };
 }
 
 function showHint(text, persist = false) {
@@ -756,74 +806,86 @@ function saveAnnotation(selectedText, comment, color) {
 
 function buildShareLink(sendResponse) {
   const url = pageKey();
-  chrome.storage.local.get(['annotations', 'stickyNotes', 'arrows'], (result) => {
-    const annotations = (result.annotations || []).filter((item) => samePage(item.url));
-    const stickyNotes = (result.stickyNotes || []).filter((item) => samePage(item.url));
-    const arrows = (result.arrows || []).filter((item) => samePage(item.url));
-    if (!annotations.length && !stickyNotes.length && !arrows.length) {
+  if (!/^https?:\/\//i.test(url)) {
+    sendResponse({ error: 'unsupported' });
+    return;
+  }
+  chrome.storage.local.get(SHARE_KEYS, (result) => {
+    if (chrome.runtime.lastError) {
+      sendResponse({ error: 'storage' });
+      return;
+    }
+    const payload = { v: 1 };
+    for (const key of SHARE_KEYS) {
+      payload[key] = (result[key] || []).filter((item) => (
+        typeof item.url === 'string' && stripShare(item.url) === url
+      )).map((item) => shareItem(key, item)).filter(Boolean);
+    }
+    if (SHARE_KEYS.every((key) => payload[key].length === 0)) {
       sendResponse({ error: 'empty' });
       return;
     }
-    const token = encodeShare({ v: 1, annotations, stickyNotes, arrows });
-    const [base, hash = ''] = url.split('#');
-    sendResponse({ url: hash ? `${base}#${hash}&hlshare=${token}` : `${base}#hlshare=${token}` });
+    const separator = url.includes('#') ? '&' : '#';
+    const link = `${url}${separator}hlshare=${encodeShare(payload)}`;
+    sendResponse(link.length <= SHARE_LIMIT ? { url: link } : { error: 'tooLong' });
   });
 }
 
-function importShareFromLocation(done) {
-  const hash = window.location.hash.replace(/^#/, '');
-  const match = hash.match(/(?:^|&)hlshare=([^&]*)/);
-  if (!match) {
-    done();
-    return;
-  }
-
-  let payload;
+async function importShareFromLocation() {
+  const href = window.location.href;
+  if (!/^https?:\/\//i.test(href)) return;
+  const match = window.location.hash.slice(1).match(/(?:^|&)hlshare=([^&]*)/);
+  if (!match) return;
+  const url = stripShare(href);
   try {
-    payload = decodeShare(decodeURIComponent(match[1]));
+    if (href.length > SHARE_LIMIT || !/^[\w-]+$/.test(match[1])) throw new Error('Invalid share token');
+    const payload = decodeShare(match[1]);
+    if (payload?.v !== 1) throw new Error('Invalid share version');
+    const incoming = {};
+    for (const key of SHARE_KEYS) {
+      const items = payload[key] ?? [];
+      if (!Array.isArray(items)) throw new Error('Invalid share collection');
+      incoming[key] = items.map((item) => shareItem(key, item)).filter(Boolean);
+    }
+    if (SHARE_KEYS.every((key) => incoming[key].length === 0)) throw new Error('Empty share');
+
+    const result = await chrome.storage.local.get(SHARE_KEYS);
+    const added = {};
+    const patch = {};
+    const annotations = mergeSharedItems(result.annotations || [], incoming.annotations, url);
+    for (const key of SHARE_KEYS) {
+      const current = result[key] || [];
+      const merged = key === 'annotations' ? annotations : mergeSharedItems(current, incoming[key], url);
+      added[key] = merged.added;
+      if (key === 'stickyNotes') {
+        for (const note of added[key]) note.anchorId = annotations.ids.get(note.anchorId) || note.anchorId;
+      }
+      if (added[key].length) patch[key] = [...current, ...added[key]];
+    }
+    if (Object.keys(patch).length) await chrome.storage.local.set(patch);
+    if (href === window.location.href) {
+      history.replaceState(history.state, '', url);
+      showHint(Object.keys(patch).length ? 'Пометки из ссылки добавлены' : 'Эти пометки уже добавлены');
+    }
+    return url === pageKey() ? added : undefined;
   } catch (error) {
     log.error('Не удалось прочитать ссылку с пометками:', error);
-    done();
-    return;
+    showHint('Не удалось добавить пометки из ссылки');
   }
-  if (!payload || payload.v !== 1) {
-    done();
-    return;
-  }
-
-  const url = pageKey();
-  chrome.storage.local.get(['annotations', 'stickyNotes', 'arrows'], (result) => {
-    const merge = (current, incoming) => {
-      const list = [...(current || [])];
-      const ids = new Set(list.map((item) => item.id));
-      (incoming || []).slice(0, 500).forEach((item) => {
-        if (!item || item.id == null || ids.has(item.id)) return;
-        list.push({ ...item, url });
-        ids.add(item.id);
-      });
-      return list;
-    };
-    chrome.storage.local.set({
-      annotations: merge(result.annotations, payload.annotations),
-      stickyNotes: merge(result.stickyNotes, payload.stickyNotes),
-      arrows: merge(result.arrows, payload.arrows)
-    }, () => {
-      const clean = pageKey();
-      if (clean !== window.location.href) history.replaceState(null, '', clean);
-      showHint('Пометки из ссылки добавлены на страницу');
-      done();
-    });
-  });
 }
 
-function boot() {
-  importShareFromLocation(() => {
+async function boot() {
+  await importShareFromLocation();
+  return new Promise((resolve) => {
     chrome.storage.local.get(['showComments', 'showStickers'], (settings) => {
       notesVisible = settings.showComments !== false;
       stickersVisible = settings.showStickers !== false;
       loadAnnotations(() => {
         loadStickyNotes(() => {
-          loadArrows(() => applyVisibility());
+          loadArrows(() => {
+            applyVisibility();
+            resolve();
+          });
         });
       });
     });
@@ -847,7 +909,17 @@ window.addEventListener('scroll', () => renderArrows(), true);
 window.addEventListener('resize', () => renderArrows());
 
 if (isChromeAPIAvailable()) {
-  boot();
+  let importQueue = boot();
+  window.addEventListener('hashchange', () => {
+    importQueue = importQueue.then(async () => {
+      const added = await importShareFromLocation();
+      if (!added) return;
+      added.annotations.forEach((ann) => highlightText(ann.text, ann.comment, ann.color, ann.id));
+      added.stickyNotes.forEach((note) => createStickyNote(note));
+      pageArrows.push(...added.arrows);
+      applyVisibility();
+    });
+  });
 } else {
   log.warn('Chrome API недоступен. Расширение не будет работать.');
 }
